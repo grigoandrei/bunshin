@@ -3,68 +3,110 @@ use std::time::Duration;
 
 use hdrhistogram::Histogram;
 use tokio::time::{Instant, sleep_until};
+use tokio_util::task::TaskTracker;
 
-/// Fires `rate` times per second for `duration`.
-/// Each fire records its send lag. A reporter prints a summary every second.
-pub async fn run_schedule(rate: u32, duration: Duration) {
+/// Everything the worker measures in one second.
+struct Stats {
+    lag: Histogram<u64>,     // sent minus scheduled
+    latency: Histogram<u64>, // response minus scheduled
+    ok: u64,
+    errors: u64,
+}
+
+impl Stats {
+    fn new() -> Self {
+        Stats {
+            lag: new_hist(),
+            latency: new_hist(),
+            ok: 0,
+            errors: 0,
+        }
+    }
+}
+
+// Range 1 µs to 60 s. 3 significant digits.
+fn new_hist() -> Histogram<u64> {
+    Histogram::<u64>::new_with_bounds(1, 60_000_000, 3).unwrap()
+}
+
+/// Sends GET `url` at `rate` per second for `duration`.
+/// A reporter prints a summary every second.
+pub async fn run_schedule(url: String, rate: u32, duration: Duration) {
     let interval = Duration::from_secs(1) / rate;
     let total: u32 = rate * (duration.as_secs() as u32);
 
-    // Values are in microseconds
-    let hist = Arc::new(Mutex::new(
-        Histogram::<u64>::new_with_bounds(1, 60_000_000, 3).unwrap(),
-    ));
+    let stats = Arc::new(Mutex::new(Stats::new()));
 
-    // Reporter task. Runs once per second
-    let reporter_hist = Arc::clone(&hist);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    let reporter_stats = Arc::clone(&stats);
     let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
     let reporter = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
-        tick.tick().await; // The first tick fires at once. Skip it.
+        tick.tick().await;
         loop {
             tokio::select! {
                 _ = tick.tick() => {
-                    report(&reporter_hist);
+                    report(&reporter_stats);
                 }
-
                 _ = &mut done_rx => {
-                    report(&reporter_hist);
+                    report(&reporter_stats);
                     break;
                 }
             }
         }
     });
 
+    let tracker = TaskTracker::new();
     let start = Instant::now();
     for n in 0..total {
         let scheduled = start + interval * n;
         sleep_until(scheduled).await;
 
-       // make a handle to the histogram for this task.
-        let handle = Arc::clone(&hist);
+        let stats = Arc::clone(&stats);
+        let client = client.clone();
+        let url = url.clone();
 
-        tokio::spawn(async move {
-            let lag = Instant::now().duration_since(scheduled);
-            // lock the histogram and record lag in microseconds.
-            let mut histo = handle.lock().unwrap();
-            let micros = lag.as_micros() as u64;
-            histo.record(micros).unwrap();
+        tracker.spawn(async move {
+            let sent = Instant::now();
+            let result = client.get(&url).send().await;
+            let done = Instant::now();
+
+            let lag: u64 = (sent - scheduled).as_micros() as u64;
+            let latency: u64 = (done - scheduled).as_micros() as u64;
+
+            let mut s = stats.lock().unwrap();
+            s.lag.record(lag).unwrap();
+            s.latency.record(latency).unwrap();
+
+            match result {
+                Ok(resp) if resp.status().is_success() => s.ok += 1,
+                _ => s.errors += 1
+            }
         });
     }
+
+    tracker.close();
+    tracker.wait().await;
+
     done_tx.send(()).unwrap();
     reporter.await.unwrap();
-
 }
 
-fn report(hist: &Mutex<Histogram<u64>>) {
-    let mut h = hist.lock().unwrap();
-    let p99 = h.value_at_quantile(0.99);
-    let count = h.len();
-    let p50 = h.value_at_quantile(0.50);
-    let max = h.max();
-    println!("count={count} p50={p50}µs p99={p99}µs max={max}µs");
+fn report(stats: &Mutex<Stats>) {
+    let mut s = stats.lock().unwrap();
 
-    // reset it so each line covers one second
-     h.reset();
+    let p50 = s.latency.value_at_quantile(0.50);
+    let p99 = s.latency.value_at_quantile(0.99);
+    let lag_p99 = s.lag.value_at_quantile(0.99);
+    let max = s.latency.max();
+    println!(
+        "ok={} errors={} p50={p50}µs p99={p99}µs max={max}µs lag_p99={lag_p99}µs",
+        s.ok, s.errors
+    );
+    *s = Stats::new();
 
 }
